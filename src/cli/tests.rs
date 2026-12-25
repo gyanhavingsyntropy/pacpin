@@ -116,6 +116,7 @@ use crate::{find_matching_pin, parse_install_flags};
                 desc: "test".to_string(),
                 isize: 100,
                 optional_for: Vec::new(),
+                required_by_optional: Vec::new(),
                 dropped_by: Vec::new(),
                 is_projected: false,
             },
@@ -125,6 +126,7 @@ use crate::{find_matching_pin, parse_install_flags};
                 desc: "test plugin".to_string(),
                 isize: 200,
                 optional_for: vec!["ffmpeg".to_string()],
+                required_by_optional: Vec::new(),
                 dropped_by: Vec::new(),
                 is_projected: false,
             },
@@ -132,7 +134,7 @@ use crate::{find_matching_pin, parse_install_flags};
 
         let pure: Vec<String> = orphans
             .iter()
-            .filter(|o| o.optional_for.is_empty())
+            .filter(|o| o.is_pure())
             .map(|o| o.name.clone())
             .collect();
 

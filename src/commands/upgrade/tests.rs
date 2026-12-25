@@ -7,6 +7,7 @@ fn noconfirm_only_autoremoves_pure_orphans_when_requested() {
     let make_orphan = |name: &str, optional_for: Vec<String>| OrphanPackage {
         name: name.into(), version: "1".into(), isize: 1,
         desc: String::new(), is_projected: false, dropped_by: Vec::new(), optional_for,
+        required_by_optional: Vec::new(),
     };
     let orphans = vec![
         make_orphan("pure", Vec::new()),

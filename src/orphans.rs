@@ -32,12 +32,14 @@ pub struct OrphanPackage {
     pub is_projected: bool,
     pub dropped_by: Vec<String>,
     pub optional_for: Vec<String>,
+    #[serde(default)]
+    pub required_by_optional: Vec<String>,
 }
 
 impl OrphanPackage {
     #[inline]
     pub fn is_pure(&self) -> bool {
-        self.optional_for.is_empty()
+        self.optional_for.is_empty() && self.required_by_optional.is_empty()
     }
 }
 
@@ -255,6 +257,7 @@ impl OrphanManager {
                     is_projected: false,
                     dropped_by: Vec::new(),
                     optional_for: opt_for,
+                    required_by_optional: Vec::new(),
                 });
             } else if !update_cand_deps.is_empty() {
                 let mut all_dropping = true;
@@ -287,20 +290,83 @@ impl OrphanManager {
                         is_projected: true,
                         dropped_by,
                         optional_for: opt_for,
+                        required_by_optional: Vec::new(),
                     });
                 }
             }
         }
 
         Self::prune_orphan_cycles(&mut orphans);
+        Self::propagate_required_by_optional(local, &mut orphans, &mut satisfier_cache);
 
         orphans.sort_by(|a, b| {
-            let a_opt = !a.optional_for.is_empty();
-            let b_opt = !b.optional_for.is_empty();
+            let a_opt = !a.is_pure();
+            let b_opt = !b.is_pure();
             a_opt.cmp(&b_opt).then_with(|| a.name.cmp(&b.name))
         });
 
         orphans
+    }
+
+    /// Marks orphaned packages that are hard dependencies (directly or transitively)
+    /// of active optional orphans so they are not misclassified as pure orphans.
+    /// Isolated hard-dependency orphan cycles with no active optional parent stay pure.
+    fn propagate_required_by_optional(
+        local: &alpm::Db,
+        orphans: &mut [OrphanPackage],
+        satisfier_cache: &mut HashMap<String, Option<String>>,
+    ) {
+        let orphan_idx: HashMap<String, usize> = orphans
+            .iter()
+            .enumerate()
+            .map(|(i, o)| (o.name.clone(), i))
+            .collect();
+        let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+        let mut visited: HashSet<String> = HashSet::new();
+
+        for o in orphans.iter() {
+            if !o.optional_for.is_empty() && visited.insert(o.name.clone()) {
+                queue.push_back(o.name.clone());
+            }
+        }
+
+        while let Some(parent_name) = queue.pop_front() {
+            let Ok(parent_pkg) = local.pkg(parent_name.as_str()) else {
+                continue;
+            };
+            for dep in parent_pkg.depends() {
+                let sat_name = satisfier_cache
+                    .entry(dep.to_string())
+                    .or_insert_with_key(|spec| {
+                        local
+                            .pkgs()
+                            .find_satisfier(spec.as_str())
+                            .map(|p| p.name().to_string())
+                    })
+                    .clone();
+                let Some(sat_name) = sat_name else {
+                    continue;
+                };
+                if sat_name == parent_name {
+                    continue;
+                }
+                let Some(&idx) = orphan_idx.get(&sat_name) else {
+                    continue;
+                };
+                if orphans[idx].optional_for.is_empty() {
+                    if !orphans[idx].required_by_optional.contains(&parent_name) {
+                        orphans[idx].required_by_optional.push(parent_name.clone());
+                    }
+                    if visited.insert(sat_name.clone()) {
+                        queue.push_back(sat_name);
+                    }
+                }
+            }
+        }
+
+        for o in orphans.iter_mut() {
+            o.required_by_optional.sort();
+        }
     }
 
     /// Prunes optional parent references that are part of isolated cycles or dead references.
@@ -464,6 +530,7 @@ mod tests {
             is_projected: false,
             dropped_by: Vec::new(),
             optional_for: Vec::new(),
+            required_by_optional: Vec::new(),
         };
         assert!(pure.is_pure());
 
@@ -475,8 +542,179 @@ mod tests {
             is_projected: false,
             dropped_by: Vec::new(),
             optional_for: vec!["parent-app".to_string()],
+            required_by_optional: Vec::new(),
         };
         assert!(!opt.is_pure());
+
+        let req_by_opt = OrphanPackage {
+            name: "req-lib".to_string(),
+            version: "1.0".to_string(),
+            isize: 300,
+            desc: "required by optional orphan".to_string(),
+            is_projected: false,
+            dropped_by: Vec::new(),
+            optional_for: Vec::new(),
+            required_by_optional: vec!["evince".to_string()],
+        };
+        assert!(!req_by_opt.is_pure());
+    }
+
+    #[test]
+    fn detect_marks_hard_deps_of_optional_orphans_as_non_pure() {
+        let root = std::env::temp_dir().join(format!(
+            "pacpin-orphan-req-by-opt-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let dbpath = root.join("db");
+        let local_dir = dbpath.join("local");
+        fs::create_dir_all(&local_dir).unwrap();
+        fs::write(local_dir.join("ALPM_DB_VERSION"), "9\n").unwrap();
+
+        let write_pkg = |name: &str,
+                         ver: &str,
+                         reason: u8,
+                         depends: &[&str],
+                         optdepends: &[&str],
+                         provides: &[&str]| {
+            let dir = local_dir.join(format!("{name}-{ver}"));
+            fs::create_dir_all(&dir).unwrap();
+            let mut desc = format!(
+                "%NAME%\n{name}\n\n%VERSION%\n{ver}\n\n%ARCH%\nx86_64\n\n%REASON%\n{reason}\n\n"
+            );
+            if !depends.is_empty() {
+                desc.push_str("%DEPENDS%\n");
+                for d in depends {
+                    desc.push_str(d);
+                    desc.push('\n');
+                }
+                desc.push('\n');
+            }
+            if !optdepends.is_empty() {
+                desc.push_str("%OPTDEPENDS%\n");
+                for o in optdepends {
+                    desc.push_str(o);
+                    desc.push('\n');
+                }
+                desc.push('\n');
+            }
+            if !provides.is_empty() {
+                desc.push_str("%PROVIDES%\n");
+                for p in provides {
+                    desc.push_str(p);
+                    desc.push('\n');
+                }
+                desc.push('\n');
+            }
+            fs::write(dir.join("desc"), desc).unwrap();
+        };
+
+        // Explicit app with optional dependencies on evince and imagemagick.
+        write_pkg("app", "1-1", 0, &[], &["evince", "imagemagick"], &[]);
+        // Optional orphans and their hard dependencies (including transitive & virtual provider).
+        write_pkg(
+            "evince",
+            "1-1",
+            1,
+            &["gnome-desktop", "gspell>=2", "libsynctex"],
+            &[],
+            &[],
+        );
+        write_pkg("gnome-desktop", "1-1", 1, &[], &[], &[]);
+        write_pkg("gspell", "2-1", 1, &["spell-backend"], &[], &[]);
+        write_pkg("spell-backend", "1-1", 1, &[], &[], &[]);
+        write_pkg("libsynctex", "1-1", 1, &[], &[], &[]);
+        write_pkg("imagemagick", "1-1", 1, &["liblqr"], &[], &[]);
+        write_pkg("liblqr", "1-1", 1, &[], &[], &[]);
+        // Truly pure orphan and isolated hard-dependency orphan cycle.
+        write_pkg("libobjc", "1-1", 1, &[], &[], &[]);
+        write_pkg("cyc-a", "1-1", 1, &["cyc-b"], &[], &[]);
+        write_pkg("cyc-b", "1-1", 1, &["cyc-a"], &[], &[]);
+
+        let alpm = Alpm::new(root.to_str().unwrap(), dbpath.to_str().unwrap()).unwrap();
+        let orphans = OrphanManager::detect(&alpm, &[]);
+        let _ = fs::remove_dir_all(&root);
+
+        let by_name: HashMap<&str, &OrphanPackage> =
+            orphans.iter().map(|o| (o.name.as_str(), o)).collect();
+        let pure_names: Vec<&str> = orphans
+            .iter()
+            .filter(|o| o.is_pure())
+            .map(|o| o.name.as_str())
+            .collect();
+
+        assert_eq!(pure_names, vec!["cyc-a", "cyc-b", "libobjc"]);
+        assert_eq!(by_name["evince"].optional_for, vec!["app"]);
+        assert_eq!(by_name["imagemagick"].optional_for, vec!["app"]);
+        assert_eq!(by_name["gnome-desktop"].required_by_optional, vec!["evince"]);
+        assert_eq!(by_name["gspell"].required_by_optional, vec!["evince"]);
+        assert_eq!(by_name["spell-backend"].required_by_optional, vec!["gspell"]);
+        assert_eq!(by_name["libsynctex"].required_by_optional, vec!["evince"]);
+        assert_eq!(by_name["liblqr"].required_by_optional, vec!["imagemagick"]);
+    }
+
+    #[test]
+    fn detect_marks_virtual_provider_of_optional_orphan_as_non_pure() {
+        let root = std::env::temp_dir().join(format!(
+            "pacpin-orphan-virtual-req-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let dbpath = root.join("db");
+        let local_dir = dbpath.join("local");
+        fs::create_dir_all(&local_dir).unwrap();
+        fs::write(local_dir.join("ALPM_DB_VERSION"), "9\n").unwrap();
+
+        let write_pkg = |name: &str,
+                         ver: &str,
+                         reason: u8,
+                         depends: &[&str],
+                         optdepends: &[&str],
+                         provides: &[&str]| {
+            let dir = local_dir.join(format!("{name}-{ver}"));
+            fs::create_dir_all(&dir).unwrap();
+            let mut desc = format!(
+                "%NAME%\n{name}\n\n%VERSION%\n{ver}\n\n%ARCH%\nx86_64\n\n%REASON%\n{reason}\n\n"
+            );
+            if !depends.is_empty() {
+                desc.push_str("%DEPENDS%\n");
+                for d in depends {
+                    desc.push_str(d);
+                    desc.push('\n');
+                }
+                desc.push('\n');
+            }
+            if !optdepends.is_empty() {
+                desc.push_str("%OPTDEPENDS%\n");
+                for o in optdepends {
+                    desc.push_str(o);
+                    desc.push('\n');
+                }
+                desc.push('\n');
+            }
+            if !provides.is_empty() {
+                desc.push_str("%PROVIDES%\n");
+                for p in provides {
+                    desc.push_str(p);
+                    desc.push('\n');
+                }
+                desc.push('\n');
+            }
+            fs::write(dir.join("desc"), desc).unwrap();
+        };
+
+        write_pkg("app", "1-1", 0, &[], &["evince"], &[]);
+        write_pkg("evince", "1-1", 1, &["gspell>=2"], &[], &[]);
+        write_pkg("virtual-spell", "1-1", 1, &[], &[], &["gspell=2"]);
+
+        let alpm = Alpm::new(root.to_str().unwrap(), dbpath.to_str().unwrap()).unwrap();
+        let orphans = OrphanManager::detect(&alpm, &[]);
+        let _ = fs::remove_dir_all(&root);
+
+        let by_name: HashMap<&str, &OrphanPackage> =
+            orphans.iter().map(|o| (o.name.as_str(), o)).collect();
+        assert!(!by_name["virtual-spell"].is_pure());
+        assert_eq!(by_name["virtual-spell"].required_by_optional, vec!["evince"]);
     }
 
     #[test]
@@ -507,6 +745,7 @@ mod tests {
                 is_projected: false,
                 dropped_by: Vec::new(),
                 optional_for: vec!["ffmpeg".to_string()],
+                required_by_optional: Vec::new(),
             },
             OrphanPackage {
                 name: "meson".to_string(),
@@ -516,6 +755,7 @@ mod tests {
                 is_projected: false,
                 dropped_by: Vec::new(),
                 optional_for: Vec::new(),
+                required_by_optional: Vec::new(),
             },
         ];
         let has_change = OrphanManager::has_changed_from_known(&current_identical, Some(&known));
@@ -531,6 +771,7 @@ mod tests {
                 is_projected: false,
                 dropped_by: Vec::new(),
                 optional_for: Vec::new(), // Now pure!
+                required_by_optional: Vec::new(),
             },
             OrphanPackage {
                 name: "meson".to_string(),
@@ -540,6 +781,7 @@ mod tests {
                 is_projected: false,
                 dropped_by: Vec::new(),
                 optional_for: Vec::new(),
+                required_by_optional: Vec::new(),
             },
         ];
         let has_change_converted = OrphanManager::has_changed_from_known(&current_converted, Some(&known));
@@ -555,6 +797,7 @@ mod tests {
                 is_projected: false,
                 dropped_by: Vec::new(),
                 optional_for: Vec::new(),
+                required_by_optional: Vec::new(),
             },
         ];
         let has_change_new = OrphanManager::has_changed_from_known(&current_new_orphan, Some(&known));
@@ -571,6 +814,7 @@ mod tests {
             name: "plugin".into(), version: "1".into(), isize: 1, desc: String::new(),
             is_projected: false, dropped_by: Vec::new(),
             optional_for: vec!["parent-b".into()],
+            required_by_optional: Vec::new(),
         };
         assert!(!OrphanManager::has_changed_from_known(&[plugin.clone()], Some(&known)));
         plugin.optional_for.clear();
@@ -585,6 +829,7 @@ mod tests {
         OrphanPackage {
             name: name.into(), version: "1".into(), isize: 1, desc: String::new(),
             is_projected: false, dropped_by: Vec::new(), optional_for: Vec::new(),
+            required_by_optional: Vec::new(),
         }
     }
 
@@ -647,6 +892,7 @@ mod tests {
                 is_projected: false,
                 dropped_by: Vec::new(),
                 optional_for: vec!["pkg-b".to_string()],
+                required_by_optional: Vec::new(),
             },
             OrphanPackage {
                 name: "pkg-b".to_string(),
@@ -656,6 +902,7 @@ mod tests {
                 is_projected: false,
                 dropped_by: Vec::new(),
                 optional_for: vec!["pkg-a".to_string()],
+                required_by_optional: Vec::new(),
             },
         ];
 
@@ -684,6 +931,7 @@ mod tests {
                 is_projected: false,
                 dropped_by: Vec::new(),
                 optional_for: vec!["parent-b".to_string()],
+                required_by_optional: Vec::new(),
             },
         ];
 
@@ -706,6 +954,7 @@ mod tests {
                 is_projected: false,
                 dropped_by: Vec::new(),
                 optional_for: vec!["pkg-b".to_string()],
+                required_by_optional: Vec::new(),
             },
             OrphanPackage {
                 name: "pkg-b".to_string(),
@@ -715,6 +964,7 @@ mod tests {
                 is_projected: false,
                 dropped_by: Vec::new(),
                 optional_for: vec!["pkg-c".to_string()],
+                required_by_optional: Vec::new(),
             },
             OrphanPackage {
                 name: "pkg-c".to_string(),
@@ -724,6 +974,7 @@ mod tests {
                 is_projected: false,
                 dropped_by: Vec::new(),
                 optional_for: vec!["pkg-a".to_string()],
+                required_by_optional: Vec::new(),
             },
         ];
 
@@ -751,6 +1002,7 @@ mod tests {
                 is_projected: false,
                 dropped_by: Vec::new(),
                 optional_for: vec!["active-app-a".to_string()],
+                required_by_optional: Vec::new(),
             },
             OrphanPackage {
                 name: "plugin-c".to_string(),
@@ -760,6 +1012,7 @@ mod tests {
                 is_projected: false,
                 dropped_by: Vec::new(),
                 optional_for: vec!["plugin-b".to_string()],
+                required_by_optional: Vec::new(),
             },
         ];
 
@@ -784,6 +1037,7 @@ mod tests {
                 is_projected: false,
                 dropped_by: Vec::new(),
                 optional_for: vec!["cycle-b".to_string()],
+                required_by_optional: Vec::new(),
             },
             OrphanPackage {
                 name: "cycle-b".to_string(),
@@ -793,6 +1047,7 @@ mod tests {
                 is_projected: false,
                 dropped_by: Vec::new(),
                 optional_for: vec!["cycle-a".to_string()],
+                required_by_optional: Vec::new(),
             },
             OrphanPackage {
                 name: "plugin-x".to_string(),
@@ -802,6 +1057,7 @@ mod tests {
                 is_projected: false,
                 dropped_by: Vec::new(),
                 optional_for: vec!["cycle-a".to_string(), "vlc".to_string()],
+                required_by_optional: Vec::new(),
             },
         ];
 

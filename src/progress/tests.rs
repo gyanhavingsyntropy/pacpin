@@ -344,6 +344,7 @@ fn temporary_source_display_is_preparation_and_resets_on_all_paths() {
                     name: "fixture-orphan".into(), version: "1-1".into(), isize: 1,
                     desc: "No host package operations".into(), is_projected: false,
                     dropped_by: Vec::new(), optional_for: Vec::new(),
+                    required_by_optional: Vec::new(),
                 },
             ], true));
             assert_eq!(selected, ["fixture-orphan"]);

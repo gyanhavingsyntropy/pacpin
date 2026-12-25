@@ -313,13 +313,13 @@ pub fn render_orphans_summary(orphans: &[crate::db::OrphanPackage]) {
     let pure: Vec<(usize, &crate::db::OrphanPackage)> = orphans
         .iter()
         .enumerate()
-        .filter(|(_, o)| o.optional_for.is_empty())
+        .filter(|(_, o)| o.is_pure())
         .collect();
 
     let optional: Vec<(usize, &crate::db::OrphanPackage)> = orphans
         .iter()
         .enumerate()
-        .filter(|(_, o)| !o.optional_for.is_empty())
+        .filter(|(_, o)| !o.is_pure())
         .collect();
 
     let tot_size: i64 = orphans.iter().map(|o| o.isize).sum();
@@ -345,6 +345,8 @@ pub fn render_orphans_summary(orphans: &[crate::db::OrphanPackage]) {
             )
         } else if !o.optional_for.is_empty() {
             format!(" (opt for: {})", o.optional_for.join(", ").dimmed())
+        } else if !o.required_by_optional.is_empty() {
+            format!(" (req by: {})", o.required_by_optional.join(", ").dimmed())
         } else {
             String::new()
         };
@@ -434,8 +436,10 @@ fn orphan_selection_inner(
                 let size_str = format_size(o.isize);
                 let note = if o.is_projected && !o.dropped_by.is_empty() {
                     format!("(dropped by: {})", o.dropped_by.join(", "))
-                } else if !is_pure {
+                } else if !o.optional_for.is_empty() {
                     format!("(for: {})", o.optional_for.join(", "))
+                } else if !o.required_by_optional.is_empty() {
+                    format!("(req by: {})", o.required_by_optional.join(", "))
                 } else {
                     String::new()
                 };
